@@ -340,7 +340,8 @@ where
         && inc.next_retry_at <= now
     {
         inc.sends += 1;
-        inc.next_retry_at = now.saturating_add(30u64 << (inc.sends - 1));
+        let shift = (inc.sends - 1).min(6);
+        inc.next_retry_at = now.saturating_add(cfg.retry_base_secs.saturating_mul(1u64 << shift));
         changed = true;
         return Ok(TickOutcome {
             changed,

@@ -7,6 +7,7 @@
 //! when using a callback-specific `BDN_RECOVERY_REDIRECT_URI`). Dynamic Client
 //! Registration (`/oauth/register`) is intentionally omitted.
 use super::super::{App, Failure, Reply, response};
+use super::config::{OAuthPolicy, RuntimeConfig};
 use super::model::{Binding, RevocationTarget, ct_eq, sha256_hex};
 use super::store::atomic_write;
 use super::webhook;
@@ -51,8 +52,6 @@ pub(super) const CHATGPT_CLIENT: &str = "https://chatgpt.com/oauth/client.json";
 pub(super) const SCOPE: &str = "recovery";
 const MAX_SNAPSHOT: u64 = 8 * 1024 * 1024;
 const TOKEN_BODY_LIMIT: usize = 16 * 1024;
-const TOKEN_BODY_TIMEOUT: Duration = Duration::from_secs(5);
-const REVOCATION_WINDOW: Duration = Duration::from_secs(30 * 86400);
 
 pub(super) struct OAuth {
     server: Arc<AuthorizationServer<MemoryStorage>>,
@@ -63,6 +62,8 @@ pub(super) struct OAuth {
     healthy: AtomicBool,
     cimd: webhook::Sender,
     cimd_until: AtomicU64,
+    policy: OAuthPolicy,
+    body_timeout: Duration,
     pub(super) resource: String,
     pub(super) redirect: String,
     cimd_policy: CimdPolicy,
@@ -72,16 +73,22 @@ fn scopes() -> ScopeSet {
     ScopeSet::parse(SCOPE).expect("valid constant scope")
 }
 
-fn revocation_window() -> RevocationWindow {
-    let time = SystemTime::now();
-    RevocationWindow {
-        recorded_at: time,
-        until: time + REVOCATION_WINDOW,
-    }
-}
-
 impl OAuth {
-    pub(super) fn open(space: &Path, origin: &str, redirect: &str) -> Result<Arc<Self>> {
+    fn revocation_window(&self) -> RevocationWindow {
+        let time = SystemTime::now();
+        RevocationWindow {
+            recorded_at: time,
+            until: time + Duration::from_secs(self.policy.refresh_token_ttl_secs),
+        }
+    }
+
+    pub(super) fn open(
+        space: &Path,
+        origin: &str,
+        redirect: &str,
+        policy: OAuthPolicy,
+        runtime: RuntimeConfig,
+    ) -> Result<Arc<Self>> {
         let file = space.join("autorecovery-oauth-v1.json");
         let store = match File::open(&file) {
             Ok(f) => {
@@ -109,10 +116,10 @@ impl OAuth {
         cfg.scopes_supported = Some(vec![SCOPE.into()]);
         cfg.allowed_resources = Some(vec![resource.clone().into_boxed_str()].into_boxed_slice());
         cfg.protected_resources = Some(vec![resource.clone()]);
-        cfg.authorization_code_ttl = Duration::from_secs(120);
-        cfg.access_token_ttl = Duration::from_secs(3600);
-        // Absolute refresh chain lifetime (30 days from initial pairing).
-        cfg.refresh_token_ttl = Some(Duration::from_secs(30 * 86400));
+        cfg.authorization_code_ttl = Duration::from_secs(policy.authorization_code_ttl_secs);
+        cfg.access_token_ttl = Duration::from_secs(policy.access_token_ttl_secs);
+        // Absolute refresh chain lifetime from initial pairing.
+        cfg.refresh_token_ttl = Some(Duration::from_secs(policy.refresh_token_ttl_secs));
         cfg.registration = None;
 
         let mut cimd_policy = CimdPolicy::new();
@@ -128,8 +135,10 @@ impl OAuth {
             saved: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
             healthy: AtomicBool::new(true),
-            cimd: webhook::Sender::new("chatgpt.com".into())?,
+            cimd: webhook::Sender::new("chatgpt.com".into(), runtime.webhook_timeout_secs, 4)?,
             cimd_until: 0.into(),
+            policy,
+            body_timeout: Duration::from_secs(runtime.request_body_timeout_secs),
             resource,
             redirect: redirect.to_owned(),
             cimd_policy,
@@ -208,7 +217,7 @@ impl OAuth {
         &self,
         target: &RevocationTarget,
     ) -> std::result::Result<(), Failure> {
-        let window = revocation_window();
+        let window = self.revocation_window();
         if let Some(static_id) = target.static_client.as_deref()
             && static_id != CHATGPT_CLIENT
         {
@@ -254,7 +263,7 @@ impl OAuth {
     /// Immediately purge in-memory tokens for a revoked node from a sync context,
     /// then schedule async client deletion + snapshot persistence on the runtime.
     pub(super) fn revoke_target_sync(self: &Arc<Self>, target: RevocationTarget) {
-        let window = revocation_window();
+        let window = self.revocation_window();
         if let Some(binding) = &target.binding {
             let _ = self.server.store().bdn_revoke_subject(
                 &ClientId::new(&binding.client),
@@ -335,7 +344,9 @@ impl OAuth {
                 .await
                 .map_err(|_| Failure::Internal)?;
             oauth.persist().await?;
-            oauth.cimd_until.store(t + 3600, Ordering::Relaxed);
+            oauth
+                .cimd_until
+                .store(t + oauth.policy.cimd_cache_ttl_secs, Ordering::Relaxed);
             Ok::<_, Failure>(())
         })
         .await
@@ -711,7 +722,7 @@ async fn approve(
             let _ = r_task.oauth.server.store().bdn_revoke_subject(
                 &ClientId::new(&client),
                 &subject,
-                revocation_window(),
+                r_task.oauth.revocation_window(),
             );
             let _ = r_task.oauth.persist().await;
             return Err(err);
@@ -744,7 +755,7 @@ async fn token(State(app): State<App>, req: Request) -> Reply {
     // client cannot stall other token/pairing requests.
     let (parts, body) = req.into_parts();
     let raw = tokio::time::timeout(
-        TOKEN_BODY_TIMEOUT,
+        r.oauth.body_timeout,
         axum::body::to_bytes(body, TOKEN_BODY_LIMIT),
     )
     .await

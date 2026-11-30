@@ -43,15 +43,23 @@ impl Fixture {
             better_dot_net::collaboration::ProjectStore::open(&self.0, "owner").unwrap();
         project.grant("owner", "dot-a").unwrap();
         project.grant("owner", "dot-b").unwrap();
+        let defaults = McpConfig::default();
         let root = Arc::new(Recovery {
             origin,
-            policy: PolicyConfig::default(),
-            oauth: oauth::OAuth::open(&self.0, ORIGIN, oauth::CHATGPT_REDIRECT).unwrap(),
+            config: defaults,
+            oauth: oauth::OAuth::open(
+                &self.0,
+                ORIGIN,
+                oauth::CHATGPT_REDIRECT,
+                defaults.oauth,
+                defaults.runtime,
+            )
+            .unwrap(),
             store: Arc::new(store::LedgerStore::from_state(
                 self.0.join("autorecovery-v1.json"),
                 state,
             )),
-            webhook: webhook::Sender::new("events.example.com".into()).unwrap(),
+            webhook: webhook::Sender::new("events.example.com".into(), 6, 8).unwrap(),
         });
         Arc::new(super::super::Core {
             owner: "owner".into(),
@@ -821,7 +829,7 @@ async fn concurrent_claims_yield_one_winner_and_pause_unsubscribe_work() {
     let token = "c".repeat(64);
     oauth::seed_token(&r, &token, "dot-a").await.unwrap();
 
-    let cfg = r.policy;
+    let cfg = r.config.recovery;
     let new_id = r
         .store
         .access(move |s| {
@@ -951,4 +959,341 @@ async fn concurrent_claims_yield_one_winner_and_pause_unsubscribe_work() {
     assert_eq!(u1["result"]["resultType"], "complete");
     let u2 = rpc(&app, &token, "events/unsubscribe", unsub).await.1;
     assert_eq!(u2["result"]["resultType"], "complete");
+}
+
+#[test]
+fn mcp_config_loads_overrides_and_rejects_invalid_values() {
+    let f = Fixture::new();
+    let cfg_path = f.0.join("mcp.json");
+
+    // Partial override keeps defaults for omitted fields.
+    fs::write(
+        &cfg_path,
+        r#"{
+            "recovery": { "debounce_secs": 30 },
+            "schedule": { "min_interval_secs": 300, "max_jobs_per_node": 24 },
+            "oauth": { "access_token_ttl_secs": 1800, "refresh_token_ttl_secs": 604800 },
+            "runtime": { "tick_interval_secs": 2, "sub_verify_cache_secs": 300 }
+        }"#,
+    )
+    .unwrap();
+    let cfg = McpConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(cfg.recovery.debounce_secs, 30);
+    assert_eq!(cfg.recovery.cooldown_secs, 600);
+    assert_eq!(cfg.recovery.max_claims_per_window, 144);
+    assert_eq!(cfg.schedule.min_interval_secs, 300);
+    assert_eq!(cfg.schedule.max_jobs_per_node, 24);
+    assert_eq!(cfg.oauth.access_token_ttl_secs, 1800);
+    assert_eq!(cfg.oauth.refresh_token_ttl_secs, 604800);
+    assert_eq!(cfg.runtime.tick_interval_secs, 2);
+    assert_eq!(cfg.runtime.sub_verify_cache_secs, 300);
+
+    // Bundled example config must parse and validate cleanly.
+    let example = McpConfig::load_from_path(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/deploy/advanced/mcp.example.json"
+    )))
+    .unwrap();
+    assert_eq!(example, McpConfig::default());
+
+    // Unknown field rejected.
+    fs::write(&cfg_path, r#"{"schedule": {"unknown_knob": 1}}"#).unwrap();
+    assert!(McpConfig::load_from_path(&cfg_path).is_err());
+
+    // Out-of-range value rejected.
+    fs::write(&cfg_path, r#"{"schedule": {"min_interval_secs": 10}}"#).unwrap();
+    assert!(McpConfig::load_from_path(&cfg_path).is_err());
+}
+
+#[test]
+fn schedule_engine_supports_in_at_every_cron_and_online_claim() {
+    let cfg = config::SchedulePolicy::default();
+    let mut node = Node::new_pending("c".into(), Token::new("p", 9999), true);
+    node.binding = Some(Binding {
+        subject: "sub-a".into(),
+        client: "c".into(),
+    });
+    node.schedule_subscription = Some(webhook::fixture_subscription(10_000_000_000));
+
+    let base: u64 = schedule::parse_rfc3339_unix("2026-12-01T00:00:00Z").unwrap();
+    assert_eq!(
+        schedule::parse_rfc3339_unix("2026-12-01T08:00:00+08:00").unwrap(),
+        base
+    );
+
+    assert_eq!(
+        schedule::upsert_job(
+            &mut node,
+            "too-fast".into(),
+            "every",
+            "4m",
+            None,
+            None,
+            false,
+            base,
+            &cfg,
+        )
+        .unwrap_err(),
+        schedule::ScheduleError::IntervalTooShort
+    );
+    let every = schedule::upsert_job(
+        &mut node,
+        "heartbeat".into(),
+        "every",
+        "5m",
+        None,
+        Some("check service".into()),
+        false,
+        base,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(every.next_fire_at, Some(base + 300));
+
+    assert_eq!(
+        schedule::upsert_job(
+            &mut node,
+            "spam-cron".into(),
+            "cron",
+            "* * * * *",
+            Some("+08:00"),
+            None,
+            false,
+            base,
+            &cfg,
+        )
+        .unwrap_err(),
+        schedule::ScheduleError::IntervalTooShort
+    );
+    let daily = schedule::upsert_job(
+        &mut node,
+        "morning".into(),
+        "cron",
+        "0 8 * * *",
+        Some("+08:00"),
+        Some("daily digest".into()),
+        false,
+        base,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(daily.next_fire_at, Some(base + 86400));
+
+    let oneshot = schedule::upsert_job(
+        &mut node,
+        "reminder".into(),
+        "in",
+        "30m",
+        None,
+        Some("check job".into()),
+        false,
+        base,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(oneshot.next_fire_at, Some(base + 1800));
+
+    let mut seq = 0u64;
+    let mut id_gen = || {
+        seq += 1;
+        Ok(format!("{seq:064x}"))
+    };
+    let out = schedule::tick(&mut node, base + 300, &cfg, &mut id_gen).unwrap();
+    assert!(out.changed);
+    assert_eq!(out.dispatches.len(), 1);
+    let task = &out.dispatches[0];
+    assert_eq!(task.job_id, "heartbeat");
+    assert_eq!(task.scheduled_at, base + 300);
+    assert_eq!(node.schedules["heartbeat"].next_fire_at, Some(base + 600));
+
+    assert!(schedule::record_delivery(
+        &mut node,
+        &task.job_id,
+        &task.run_id,
+        &task.event_id,
+        base + 301,
+        &cfg,
+        DeliveryOutcome::Acknowledged,
+    ));
+
+    let grant = schedule::claim("dot-a", &mut node, "heartbeat", &task.run_id, base + 305).unwrap();
+    assert!(grant.claimed);
+    assert_eq!(grant.label.as_deref(), Some("check service"));
+    assert_eq!(
+        schedule::claim("dot-a", &mut node, "heartbeat", &task.run_id, base + 306).unwrap_err(),
+        schedule::ScheduleError::AlreadyClaimed
+    );
+
+    let stale_out = schedule::tick(
+        &mut node,
+        base + 1800 + cfg.missed_grace_secs + 10,
+        &cfg,
+        &mut id_gen,
+    )
+    .unwrap();
+    assert!(stale_out.dispatches.iter().all(|d| d.job_id != "reminder"));
+    assert!(!node.schedules.contains_key("reminder"));
+}
+
+#[tokio::test]
+async fn mcp_and_cli_dual_control_for_scheduled_wakes_while_online() {
+    let f = Fixture::new();
+    let app = f.app(Ledger::default());
+    let r = get(&app).ok().unwrap();
+    let cid = oauth::fixture_chatgpt_cimd(&r, vec![oauth::CHATGPT_REDIRECT])
+        .await
+        .unwrap();
+
+    let en = enable(&app, DOT_A).await;
+    let tok = complete_public_pair(&app, cid, field(&en, "pairing_code")).await;
+    let access = field(&tok, "access_token").to_owned();
+
+    let (_, evs) = rpc(&app, &access, "events/list", json!({})).await;
+    let names: Vec<&str> = evs["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&model::EVENT_NAME));
+    assert!(names.contains(&model::SCHEDULE_EVENT_NAME));
+
+    let r = app.auto_recovery.as_ref().unwrap();
+    r.store
+        .access(|s| {
+            let n = s.nodes.get_mut("dot-a").unwrap();
+            n.schedule_subscription = Some(webhook::fixture_subscription(now().unwrap() + 3600));
+            Ok(((), true))
+        })
+        .await
+        .unwrap();
+
+    let cli_added = schedule_upsert(
+        &app,
+        "dot-a".into(),
+        "cli-job".into(),
+        "every".into(),
+        "5m".into(),
+        None,
+        Some("from dot cli".into()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cli_added["job_id"], "cli-job");
+
+    let (st, list_res) = rpc(
+        &app,
+        &access,
+        "tools/call",
+        json!({"name": "list_schedules", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        list_res["result"]["structuredContent"]["jobs"][0]["job_id"],
+        "cli-job"
+    );
+
+    let (st, up_res) = rpc(
+        &app,
+        &access,
+        "tools/call",
+        json!({
+            "name": "upsert_schedule",
+            "arguments": {
+                "job_id": "mcp-job",
+                "mode": "cron",
+                "value": "0 8 * * *",
+                "tz_offset": "+08:00",
+                "label": "daily check"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(up_res["result"]["structuredContent"]["job_id"], "mcp-job");
+
+    assert_eq!(
+        http(
+            &app,
+            "POST",
+            "/v1/recovery/pause",
+            "application/json",
+            "",
+            Some(&format!("Bearer {DOT_A}")),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+
+    let t_now = now().unwrap();
+    let cfg = r.config.schedule;
+    let run_id = r
+        .store
+        .access(move |s| {
+            let n = s.nodes.get_mut("dot-a").unwrap();
+            n.schedules.get_mut("cli-job").unwrap().next_fire_at = Some(t_now);
+            let out = schedule::tick(n, t_now, &cfg, model::random_hex).unwrap();
+            assert_eq!(out.dispatches.len(), 1);
+            Ok((out.dispatches[0].run_id.clone(), true))
+        })
+        .await
+        .unwrap();
+
+    let (st, claim_res) = rpc(
+        &app,
+        &access,
+        "tools/call",
+        json!({
+            "name": "claim_scheduled_wake",
+            "arguments": { "job_id": "cli-job", "run_id": run_id }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(claim_res["result"]["structuredContent"]["claimed"], true);
+
+    let (_, dup_res) = rpc(
+        &app,
+        &access,
+        "tools/call",
+        json!({
+            "name": "claim_scheduled_wake",
+            "arguments": { "job_id": "cli-job", "run_id": run_id }
+        }),
+    )
+    .await;
+    assert_eq!(dup_res["error"]["data"]["reason"], "already_claimed");
+
+    let (_, pause_res) = rpc(
+        &app,
+        &access,
+        "tools/call",
+        json!({
+            "name": "set_schedule_paused",
+            "arguments": { "job_id": "mcp-job", "paused": true }
+        }),
+    )
+    .await;
+    assert_eq!(pause_res["result"]["structuredContent"]["paused"], true);
+
+    let (_, del_res) = rpc(
+        &app,
+        &access,
+        "tools/call",
+        json!({
+            "name": "delete_schedule",
+            "arguments": { "job_id": "mcp-job" }
+        }),
+    )
+    .await;
+    assert_eq!(del_res["result"]["structuredContent"]["removed"], 1);
+
+    let cli_del = schedule_delete(&app, "dot-a".into(), Some("cli-job".into()), false)
+        .await
+        .unwrap();
+    assert_eq!(cli_del["removed"], 1);
 }

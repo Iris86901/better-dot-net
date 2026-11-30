@@ -4,7 +4,7 @@
 
 [![Verify](https://github.com/Iris86901/better-dot-net/actions/workflows/verify.yml/badge.svg)](https://github.com/Iris86901/better-dot-net/actions/workflows/verify.yml) [![Release](https://img.shields.io/github/v/release/Iris86901/better-dot-net)](https://github.com/Iris86901/better-dot-net/releases)
 
-> **v0.2.1 is here**: MCP Events automatic wake & recovery brings services back after the Dot cloud host sleeps, and v0.2.1 retunes the recovery limits from real-world testing — your 9C10G cloud host can now serve persistent public applications.
+> **v0.3.0 is here**: Advanced MCP wake now supports both **disconnect auto-recovery (`bdn.recovery_requested`)** and **scheduled wakes (`bdn.scheduled_wake`)** — one-shot (`--in`/`--at`), fixed interval (`--every`), and 5-field Cron (`--cron --tz`), controllable from both Dot CLI and ChatGPT MCP, with all policy & runtime parameters externalized via `BDN_MCP_CONFIG`. Your 9C10G cloud host can now both serve persistent public apps and wake on schedule hands-free.
 
 A tiny self-hosted gateway that runs on a single low-spec Oracle AMD micro VPS (1 GiB RAM, **~17.6 MiB** combined RSS across all three Rust cores) and turns a Dot cloud host into a publicly reachable, self-healing backend:
 
@@ -49,6 +49,7 @@ Built for **Dot (multi-Dot supported)** with one goal: **keep the VPS invisible 
      - **Direct public service publishing**: Apps inside Dot just listen on `localhost`—unaware they are public. Run `bdn expose <service>:<port>` to bind a globally unique subdomain (private by default, opt-in `--public` or `--token`; Owner can remove any service or revoke any node anytime).
      - **Transparent outbound proxy**: `bdn proxy` / `bdn tunnel --proxy 127.0.0.1:7890` provides a local mixed HTTP / CONNECT / SOCKS5 proxy; apps only need standard proxy env vars and never know the VPS address.
    - From then on, simply ask Dot to **autonomously deploy & publish public services while subscribing to MCP wake events (`bdn.recovery_requested`)** bound to its fixed local startup script. Whenever the cloud host sleeps or disconnects, the VPS detects the dropped WSS tunnel (15 s debounce) and automatically triggers MCP to wake Dot, restart the app, and restore public access.
+   - **Scheduled wakes (new in v0.3.0)**: Reusing the same `/mcp` URL and OAuth binding, subscribe to `bdn.scheduled_wake` and manage timers from **either** Dot CLI (`bdn schedule add <job_id> --in 30m` / `--at <RFC3339>` / `--every 5m` / `--cron "0 8 * * *" --tz +08:00`, plus `list` / `pause` / `resume` / `remove`) or ChatGPT MCP tools. Timers fire whether Dot is online or sleeping with idempotent claiming, and all defaults can be tuned via `BDN_MCP_CONFIG` (see [mcp.example.json](deploy/advanced/mcp.example.json)).
 
 ### MCP Configuration & CIMD OAuth Authorization
 

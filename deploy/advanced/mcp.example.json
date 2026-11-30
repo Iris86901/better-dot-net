@@ -1,0 +1,44 @@
+{
+  "recovery": {
+    "debounce_secs": 15,
+    "cooldown_secs": 600,
+    "budget_window_secs": 86400,
+    "max_claims_per_window": 144,
+    "lease_ttl_secs": 900,
+    "max_delivery_attempts": 3,
+    "retry_base_secs": 30,
+    "followup_interval_secs": 900,
+    "followup_max_reminders": 2,
+    "followup_lifetime_secs": 7200
+  },
+  "schedule": {
+    "min_interval_secs": 300,
+    "min_one_shot_delay_secs": 10,
+    "max_horizon_secs": 31622400,
+    "max_jobs_per_node": 16,
+    "max_triggers_per_hour": 12,
+    "missed_grace_secs": 900,
+    "max_delivery_attempts": 3,
+    "retry_base_secs": 30,
+    "run_claim_ttl_secs": 3600,
+    "max_label_bytes": 128
+  },
+  "oauth": {
+    "authorization_code_ttl_secs": 120,
+    "access_token_ttl_secs": 3600,
+    "refresh_token_ttl_secs": 2592000,
+    "cimd_cache_ttl_secs": 3600
+  },
+  "runtime": {
+    "tick_interval_secs": 5,
+    "oauth_sweep_interval_secs": 600,
+    "max_concurrent_deliveries": 8,
+    "pairing_ttl_secs": 600,
+    "sub_min_lifetime_secs": 120,
+    "sub_max_lifetime_secs": 604800,
+    "sub_verify_cache_secs": 600,
+    "sub_key_overlap_secs": 120,
+    "webhook_timeout_secs": 6,
+    "request_body_timeout_secs": 5
+  }
+}

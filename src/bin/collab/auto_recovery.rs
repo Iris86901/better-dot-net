@@ -1,5 +1,7 @@
-//! Optional Advanced MCP wake recovery control plane.
+//! Optional Advanced MCP wake recovery & scheduled wake control plane.
 //! Never sits on the data forwarding path and is completely off by default.
+#[path = "auto_recovery/config.rs"]
+mod config;
 #[path = "auto_recovery/engine.rs"]
 mod engine;
 #[path = "auto_recovery/mcp.rs"]
@@ -8,6 +10,8 @@ mod mcp;
 mod model;
 #[path = "auto_recovery/oauth.rs"]
 mod oauth;
+#[path = "auto_recovery/schedule.rs"]
+mod schedule;
 #[path = "auto_recovery/store.rs"]
 mod store;
 #[path = "auto_recovery/webhook.rs"]
@@ -24,13 +28,14 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use model::{Node, PAIRING_TTL_SECS, PolicyConfig, Token, random_hex};
-use serde_json::json;
+use config::McpConfig;
+use model::{Node, Token, random_hex};
+use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
 pub(super) struct Recovery {
     origin: String,
-    policy: PolicyConfig,
+    config: McpConfig,
     oauth: Arc<oauth::OAuth>,
     store: Arc<store::LedgerStore>,
     webhook: webhook::Sender,
@@ -54,13 +59,18 @@ impl Recovery {
         let redirect = std::env::var("BDN_RECOVERY_REDIRECT_URI")
             .unwrap_or_else(|_| oauth::CHATGPT_REDIRECT.to_owned());
         validate_redirect_uri(&redirect)?;
+        let config = McpConfig::load_from_env()?;
 
         Ok(Some(Arc::new(Self {
-            oauth: oauth::OAuth::open(space, &origin, &redirect)?,
+            oauth: oauth::OAuth::open(space, &origin, &redirect, config.oauth, config.runtime)?,
             origin,
-            policy: PolicyConfig::default(),
+            webhook: webhook::Sender::new(
+                callback_domain,
+                config.runtime.webhook_timeout_secs,
+                config.runtime.max_concurrent_deliveries,
+            )?,
+            config,
             store: Arc::new(store::LedgerStore::open(space)?),
-            webhook: webhook::Sender::new(callback_domain)?,
         })))
     }
 
@@ -144,9 +154,10 @@ async fn enable(State(app): State<App>, headers: HeaderMap) -> Reply {
     let client = format!("bdn-{}", secret()?);
     let client_secret = secret()?;
     let timestamp = now()?;
+    let pairing_ttl = recovery.config.runtime.pairing_ttl_secs;
     let entry = Node::new_pending(
         client.clone(),
-        Token::new(&pairing, timestamp + PAIRING_TTL_SECS),
+        Token::new(&pairing, timestamp + pairing_ttl),
         seen,
     );
 
@@ -223,7 +234,7 @@ async fn enable(State(app): State<App>, headers: HeaderMap) -> Reply {
         "client_id": client,
         "client_secret": client_secret,
         "pairing_code": pairing,
-        "pairing_expires_in": PAIRING_TTL_SECS,
+        "pairing_expires_in": pairing_ttl,
         "cimd_supported": recovery.oauth.redirect == oauth::CHATGPT_REDIRECT
     })))
 }
@@ -234,7 +245,7 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Reply {
     member(&app, &node).await?;
     let up = online(&app, &node);
     let t = now()?;
-    let cfg = recovery.policy;
+    let cfg = recovery.config.recovery;
     let body = recovery
         .store
         .access(move |s| {
@@ -255,11 +266,18 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Reply {
                 .as_ref()
                 .filter(|p| p.expires > t)
                 .map(|p| p.expires);
+            let schedule_sub_active = n.active_schedule_subscription(t).is_some();
+            let scheduled_jobs = n.schedules.len();
             let mut value = serde_json::to_value(snap).map_err(|_| Failure::Internal)?;
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("enabled".into(), json!(true));
                 obj.insert("pairing_pending".into(), json!(pairing_pending));
                 obj.insert("pairing_expires_at".into(), json!(pairing_expires_at));
+                obj.insert(
+                    "schedule_subscription_active".into(),
+                    json!(schedule_sub_active),
+                );
+                obj.insert("scheduled_jobs".into(), json!(scheduled_jobs));
             }
             Ok((value, false))
         })
@@ -298,6 +316,152 @@ async fn set_pause(app: App, headers: HeaderMap, paused: bool) -> Reply {
         .await?;
     tracing::info!(node = %log_node, paused, "recovery pause state updated");
     Ok(response(json!({"paused":paused})))
+}
+
+pub(super) async fn schedule_upsert(
+    app: &App,
+    node: String,
+    job_id: String,
+    mode: String,
+    value: String,
+    tz_offset: Option<String>,
+    label: Option<String>,
+    replace: bool,
+) -> std::result::Result<Value, Failure> {
+    let r = get(app)?;
+    member(app, &node).await?;
+    let t = now()?;
+    let cfg = r.config.schedule;
+    let log_node = node.clone();
+    let log_job = job_id.clone();
+    let res = r
+        .store
+        .access(move |s| {
+            let n = s.nodes.get_mut(&node).ok_or(Failure::Rejected)?;
+            match schedule::upsert_job(
+                n,
+                job_id,
+                &mode,
+                &value,
+                tz_offset.as_deref(),
+                label,
+                replace,
+                t,
+                &cfg,
+            ) {
+                Ok(view) => {
+                    let val = serde_json::to_value(view).map_err(|_| Failure::Internal)?;
+                    Ok((Ok(val), true))
+                }
+                Err(e) => Ok((Err(e), false)),
+            }
+        })
+        .await?;
+    match res {
+        Ok(val) => {
+            tracing::info!(node = %log_node, job_id = %log_job, "scheduled wake upserted via CLI");
+            Ok(val)
+        }
+        Err(schedule::ScheduleError::JobAlreadyExists) => Err(Failure::Conflict),
+        Err(schedule::ScheduleError::NotPaired | schedule::ScheduleError::LimitReached) => {
+            Err(Failure::Rejected)
+        }
+        Err(_) => Err(Failure::BadBody),
+    }
+}
+
+pub(super) async fn schedule_list(app: &App, node: String) -> std::result::Result<Value, Failure> {
+    let r = get(app)?;
+    member(app, &node).await?;
+    let up = online(app, &node);
+    let t = now()?;
+    let cfg = r.config.schedule;
+    r.store
+        .access(move |s| {
+            let Some(n) = s.nodes.get(&node) else {
+                return Ok((
+                    json!({
+                        "node_id": node,
+                        "event_name": model::SCHEDULE_EVENT_NAME,
+                        "tunnel_online": up,
+                        "paired": false,
+                        "subscription_active": false,
+                        "jobs": []
+                    }),
+                    false,
+                ));
+            };
+            let view = schedule::list_view(&node, n, up, t, &cfg);
+            let val = serde_json::to_value(view).map_err(|_| Failure::Internal)?;
+            Ok((val, false))
+        })
+        .await
+}
+
+pub(super) async fn schedule_delete(
+    app: &App,
+    node: String,
+    job_id: Option<String>,
+    all: bool,
+) -> std::result::Result<Value, Failure> {
+    let r = get(app)?;
+    member(app, &node).await?;
+    if !all && job_id.is_none() {
+        return Err(Failure::BadBody);
+    }
+    let log_node = node.clone();
+    let res = r
+        .store
+        .access(move |s| {
+            let n = s.nodes.get_mut(&node).ok_or(Failure::Rejected)?;
+            match schedule::delete_job(n, job_id.as_deref(), all) {
+                Ok(removed) => Ok((Ok(json!({"removed": removed})), removed > 0)),
+                Err(e) => Ok((Err(e), false)),
+            }
+        })
+        .await?;
+    match res {
+        Ok(val) => {
+            tracing::info!(node = %log_node, "scheduled wake deleted via CLI");
+            Ok(val)
+        }
+        Err(schedule::ScheduleError::JobNotFound) => Err(Failure::Rejected),
+        Err(_) => Err(Failure::BadBody),
+    }
+}
+
+pub(super) async fn schedule_pause(
+    app: &App,
+    node: String,
+    job_id: String,
+    paused: bool,
+) -> std::result::Result<Value, Failure> {
+    let r = get(app)?;
+    member(app, &node).await?;
+    let t = now()?;
+    let log_node = node.clone();
+    let log_job = job_id.clone();
+    let res = r
+        .store
+        .access(move |s| {
+            let n = s.nodes.get_mut(&node).ok_or(Failure::Rejected)?;
+            match schedule::set_job_paused(n, &job_id, paused, t) {
+                Ok((view, changed)) => {
+                    let val = serde_json::to_value(view).map_err(|_| Failure::Internal)?;
+                    Ok((Ok(val), changed))
+                }
+                Err(e) => Ok((Err(e), false)),
+            }
+        })
+        .await?;
+    match res {
+        Ok(val) => {
+            tracing::info!(node = %log_node, job_id = %log_job, paused, "scheduled wake pause updated via CLI");
+            Ok(val)
+        }
+        Err(schedule::ScheduleError::JobNotFound) => Err(Failure::Rejected),
+        Err(_) => Err(Failure::BadBody),
+    }
 }
 
 pub(super) fn routes() -> Router<App> {

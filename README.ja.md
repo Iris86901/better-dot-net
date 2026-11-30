@@ -4,7 +4,7 @@
 
 [![Verify](https://github.com/Iris86901/better-dot-net/actions/workflows/verify.yml/badge.svg)](https://github.com/Iris86901/better-dot-net/actions/workflows/verify.yml) [![Release](https://img.shields.io/github/v/release/Iris86901/better-dot-net)](https://github.com/Iris86901/better-dot-net/releases)
 
-> **v0.2.1 リリース**：MCP Events による自動ウェイクアップ・自動復旧で、Dot クラウドホストのスリープ後もサービスを自動で復旧します。v0.2.1 では実測に基づき復旧パラメータを調整し、9C10G 環境で永続的な公衆サービスを提供できます。
+> **v0.3.0 リリース**：Advanced の MCP ウェイクが**切断自動復旧（`bdn.recovery_requested`）**と**定時ウェイク（`bdn.scheduled_wake`）**の両方に対応しました。単発（`--in`/`--at`）・固定間隔（`--every`）・5 フィールド Cron（`--cron --tz`）を Dot CLI と ChatGPT MCP の双方から登録・一時停止・削除でき、全ポリシー設定は外部ファイル `BDN_MCP_CONFIG` で調整可能です。9C10G クラウドホストで永続公衆サービス公開と定時タスク自動起動を両立できます。
 
 低スペックな Oracle AMD 小型 VPS 1 台（メモリ 1 GiB、Rust コア 3 プロセス合計 **約 17.6 MiB**）で動作し、Dot クラウドホストを公衆公開・自動復旧対応の永続サーバーへ変える軽量セルフホスト型ゲートウェイです：
 
@@ -49,6 +49,7 @@
      - **公衆サービス直接公開**：Dot 内の Web/API はローカル待受のままで `bdn expose <サービス名>:<ポート>` により独立サブドメインへ公開（グローバル一意で上書き不可、既定非公開、`--public`/`--token` 対応、Owner はいつでも任意停止・失効可能）。
      - **透過アウトバウンド代理**：`bdn proxy` / `bdn tunnel --proxy 127.0.0.1:7890` でローカル混合 HTTP / CONNECT / SOCKS5 プロキシを提供。業務アプリは通常の環境変数だけで VPS アドレスを意識せず通信可能。
    - あとは Dot に**自律的な公衆サービス公開と、固定のローカル起動スクリプトに紐づけた MCP ウェイクイベント（`bdn.recovery_requested`）の購読**を指示するだけです。クラウドホストがスリープ・切断されると、VPS が WSS 切断を検知（15 秒デバウンス）し、MCP 経由で自動的に Dot を起動してサービスを復旧します。
+   - **定時ウェイク（v0.3.0 追加）**：同じ `/mcp` と OAuth 連携のまま `bdn.scheduled_wake` を購読すれば、Dot CLI（`bdn schedule add <job_id> --in 30m` / `--at <RFC3339>` / `--every 5m` / `--cron "0 8 * * *" --tz +08:00` および `list`/`pause`/`resume`/`remove`）と ChatGPT MCP ツールの両方から管理できます。オンライン稼働中でもスリープ中でも定刻発火して冪等にクレームでき、全パラメータは `BDN_MCP_CONFIG`（[mcp.example.json](deploy/advanced/mcp.example.json) 参照）で調整可能です。
 
 ### MCP 設定と OAuth CIMD 認可
 

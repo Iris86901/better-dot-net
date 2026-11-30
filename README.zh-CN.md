@@ -4,7 +4,7 @@
 
 [![Verify](https://github.com/Iris86901/better-dot-net/actions/workflows/verify.yml/badge.svg)](https://github.com/Iris86901/better-dot-net/actions/workflows/verify.yml) [![Release](https://img.shields.io/github/v/release/Iris86901/better-dot-net)](https://github.com/Iris86901/better-dot-net/releases)
 
-> **v0.2.1 发布**：基于 MCP Events 的自动唤醒与恢复，Dot 云主机休眠掉线后自动恢复服务，v0.2.1 按实测调整了恢复参数——你的 9C10G 云主机现在可以持久化对外提供公网服务了。
+> **v0.3.0 发布**：进阶版 MCP 唤醒现已同时支持**断线自动恢复（`bdn.recovery_requested`）**与**定时唤醒（`bdn.scheduled_wake`）**——支持一次性（`--in`/`--at`）、固定间隔（`--every`）与 5 字段 Cron（`--cron --tz`），Dot CLI 与 ChatGPT MCP 均可自主注册/暂停/取消，且全量策略参数支持通过外部配置文件 `BDN_MCP_CONFIG` 调整。你的 9C10G 云主机现在既能持久化对外提供公网服务，也能按计划自动醒来执行任务。
 
 一个轻量的自托管网关。只需一台低配甲骨文 AMD 小鸡（1 GiB 内存，三核心全套常驻仅 ~17.6 MiB），就能把 Dot 云主机打造成可公网访问、休眠后自动恢复的持久化服务器：
 
@@ -49,6 +49,7 @@
      - **公网服务发布**：Dot 内 Web/API 正常监听本地端口即可，运行 `bdn expose <服务名>:<端口>` 即可通过独立子域名对外开放（全局唯一防覆盖，默认私有，支持 `--public` 或 `--token`，Owner 可随时下线任意服务或撤销节点）。
      - **透明出站代理**：`bdn proxy` / `bdn tunnel --proxy 127.0.0.1:7890` 提供本地混合 HTTP / CONNECT / SOCKS5 代理，业务程序只需常规代理环境变量，无需知道 VPS 地址。
    - 之后只需让 Dot **自主部署并发布公网服务，同时通过 MCP 订阅唤醒事件（`bdn.recovery_requested`）**并绑定固定的本地启动脚本。云主机空闲休眠或意外掉线时，VPS 会检测到 WSS 隧道断开（15 秒防抖）并自动触发 MCP 唤醒 Dot 重启服务、恢复公网访问。
+   - **定时唤醒（v0.3.0 新增）**：复用同一个 `/mcp` 与 OAuth 绑定，订阅 `bdn.scheduled_wake` 后，既可由 Dot 执行 `bdn schedule add <job_id> --in 30m` / `--at <RFC3339>` / `--every 5m` / `--cron "0 8 * * *" --tz +08:00`（`list` / `pause` / `resume` / `remove`），也可在 ChatGPT 中直接通过 MCP 工具管理；无论 Dot 当前在线还是休眠均按时触发并支持幂等认领，所有默认阈值均可通过 `BDN_MCP_CONFIG` 配置文件（见 [mcp.example.json](deploy/advanced/mcp.example.json)）调整。
 
 ### MCP 配置与 OAuth CIMD 授权
 

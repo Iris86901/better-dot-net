@@ -60,6 +60,38 @@ revocation removes recovery rights and OAuth tokens too. If the platform lost
 the installation or credentials, stop and use the existing enrollment/recovery
 procedure; do not re-enroll silently.
 
+## Scheduled wakes (`bdn.scheduled_wake`)
+
+Scheduled wakes share the exact same `/mcp` URL and OAuth 2.1 binding (no second
+connector or Caddyfile change needed; Dot CLI commands run over existing
+`POST /v1/action`).
+
+1. In Dot/ChatGPT, subscribe to `bdn.scheduled_wake` filtered to your `node_id`.
+2. Register, inspect, pause, or cancel timers from **either** Dot CLI or ChatGPT MCP:
+   - **Dot CLI**:
+     - `bdn schedule add <job_id> --in 30m [--label "check task"] [--replace]`
+     - `bdn schedule add <job_id> --at 2026-12-01T08:00:00+08:00 [--label "one-shot"]`
+     - `bdn schedule add <job_id> --every 5m [--label "periodic check"]`
+     - `bdn schedule add <job_id> --cron "0 8 * * *" --tz +08:00 [--label "morning brief"]`
+     - `bdn schedule list`
+     - `bdn schedule pause <job_id>` / `bdn schedule resume <job_id>`
+     - `bdn schedule remove <job_id>` / `bdn schedule remove --all`
+   - **ChatGPT MCP tools** (strictly scoped to the paired node):
+     `list_schedules`, `upsert_schedule`, `delete_schedule`, `set_schedule_paused`,
+     and `claim_scheduled_wake`.
+3. Scheduled wakes trigger whether the Dot tunnel is currently online or offline,
+   and `claim_scheduled_wake(job_id, run_id)` performs a single-use idempotent
+   claim even while Dot is actively working (preventing duplicate execution on
+   webhook retries). Event payloads carry only `node_id`, `job_id`, `run_id`,
+   `scheduled_at`, and optional short `label` — never shell commands.
+
+## Configuration file (`BDN_MCP_CONFIG`)
+
+All recovery, schedule, OAuth, and runtime parameters can be tuned without
+recompiling by pointing `BDN_MCP_CONFIG` at a JSON file (see `mcp.example.json`
+for all defaults). Omitted fields keep their defaults; unknown fields or
+out-of-range values fail fast at startup.
+
 ## Defaults and maintenance
 
 - Five-second in-process tunnel observation (backed by 10s/30s tunnel keepalive);

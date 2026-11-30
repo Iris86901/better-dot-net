@@ -260,6 +260,28 @@ enum Operation {
         subdomain: String,
     },
     ServiceList,
+    ScheduleUpsert {
+        job_id: String,
+        mode: String,
+        value: String,
+        #[serde(default)]
+        tz_offset: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        replace: bool,
+    },
+    ScheduleList,
+    ScheduleDelete {
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    SchedulePause {
+        job_id: String,
+        paused: bool,
+    },
 }
 
 fn unix_seconds() -> Result<u64> {
@@ -314,6 +336,34 @@ async fn action(State(app): State<App>, headers: HeaderMap, body: Body) -> Reply
             let member = actor.clone();
             disk(app.clone(), move |p| p.check_access(&member)).await?;
             return Ok(response(hub.list(&actor, is_owner)));
+        }
+        Operation::ScheduleUpsert {
+            job_id,
+            mode,
+            value,
+            tz_offset,
+            label,
+            replace,
+        } => {
+            return Ok(response(
+                auto_recovery::schedule_upsert(
+                    &app, actor, job_id, mode, value, tz_offset, label, replace,
+                )
+                .await?,
+            ));
+        }
+        Operation::ScheduleList => {
+            return Ok(response(auto_recovery::schedule_list(&app, actor).await?));
+        }
+        Operation::ScheduleDelete { job_id, all } => {
+            return Ok(response(
+                auto_recovery::schedule_delete(&app, actor, job_id, all).await?,
+            ));
+        }
+        Operation::SchedulePause { job_id, paused } => {
+            return Ok(response(
+                auto_recovery::schedule_pause(&app, actor, job_id, paused).await?,
+            ));
         }
         other_op => {
             let expose_hub = app.expose.clone();
@@ -379,7 +429,11 @@ async fn action(State(app): State<App>, headers: HeaderMap, body: Body) -> Reply
                     Operation::ServicePublish { .. }
                     | Operation::ServiceAccess { .. }
                     | Operation::ServiceUnpublish { .. }
-                    | Operation::ServiceList => unreachable!(),
+                    | Operation::ServiceList
+                    | Operation::ScheduleUpsert { .. }
+                    | Operation::ScheduleList
+                    | Operation::ScheduleDelete { .. }
+                    | Operation::SchedulePause { .. } => unreachable!(),
                 };
                 Ok(data)
             })

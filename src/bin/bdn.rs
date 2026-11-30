@@ -51,6 +51,8 @@ bdn --https [--ca CA_PEM] https://SERVER[:PORT] PRIVATE_TOKEN_FILE COMMAND
   service access SUBDOMAIN <--private | --public | --token SECRET>
   service list | service remove SUBDOMAIN
   recovery enable | recovery status | recovery pause | recovery resume | recovery disable
+  schedule add JOB_ID <--in DUR | --at RFC3339 | --every DUR | --cron EXPR [--tz +08:00]> [--label TEXT] [--replace]
+  schedule list | schedule remove <JOB_ID | --all> | schedule pause JOB_ID | schedule resume JOB_ID
   proxy [--listen 127.0.0.1:7890]
   tunnel [--allow PORT[,START-END,...]] [--proxy 127.0.0.1:7890]
   expose SUBDOMAIN:PORT [...] [--private | --public | --token SECRET] [--proxy 127.0.0.1:7890] [--keep]";
@@ -281,6 +283,78 @@ fn parse<'a>(parts: &'a [&str]) -> Result<Command<'a>> {
                 "--keep/--proxy are only valid for bdn expose/tunnel"
             );
             json!({"action": "service_access", "subdomain": sub, "access": flags.access, "token": flags.token})
+        }
+        ["schedule", "list"] => json!({"action": "schedule_list"}),
+        ["schedule", "remove", "--all"] | ["schedule", "cancel", "--all"] => {
+            json!({"action": "schedule_delete", "all": true})
+        }
+        ["schedule", "remove", job_id] | ["schedule", "cancel", job_id] => {
+            ensure!(is_node_id(job_id), "invalid job_id");
+            json!({"action": "schedule_delete", "job_id": job_id, "all": false})
+        }
+        ["schedule", "pause", job_id] => {
+            ensure!(is_node_id(job_id), "invalid job_id");
+            json!({"action": "schedule_pause", "job_id": job_id, "paused": true})
+        }
+        ["schedule", "resume", job_id] => {
+            ensure!(is_node_id(job_id), "invalid job_id");
+            json!({"action": "schedule_pause", "job_id": job_id, "paused": false})
+        }
+        ["schedule", "add", job_id, ref rest @ ..] if !rest.is_empty() => {
+            ensure!(is_node_id(job_id), "invalid job_id");
+            let mut mode: Option<&str> = None;
+            let mut value: Option<&str> = None;
+            let mut tz_offset: Option<&str> = None;
+            let mut label: Option<&str> = None;
+            let mut replace = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--in" | "--at" | "--every" | "--cron" => {
+                        ensure!(
+                            mode.is_none(),
+                            "specify only one of --in, --at, --every, or --cron"
+                        );
+                        let m = rest[i].trim_start_matches("--");
+                        let v = *rest.get(i + 1).context("missing schedule value")?;
+                        mode = Some(m);
+                        value = Some(v);
+                        i += 2;
+                    }
+                    "--tz" => {
+                        let tz = *rest
+                            .get(i + 1)
+                            .context("--tz requires an offset like +08:00")?;
+                        tz_offset = Some(tz);
+                        i += 2;
+                    }
+                    "--label" => {
+                        let l = *rest.get(i + 1).context("--label requires text")?;
+                        label = Some(l);
+                        i += 2;
+                    }
+                    "--replace" => {
+                        replace = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown schedule option: {other}"),
+                }
+            }
+            let mode = mode.context("schedule add requires --in, --at, --every, or --cron")?;
+            let value = value.context("missing schedule value")?;
+            ensure!(
+                tz_offset.is_none() || mode == "cron",
+                "--tz is only valid with --cron"
+            );
+            json!({
+                "action": "schedule_upsert",
+                "job_id": job_id,
+                "mode": mode,
+                "value": value,
+                "tz_offset": tz_offset,
+                "label": label,
+                "replace": replace
+            })
         }
         ["proxy"] => {
             return Ok(Command::Tunnel {

@@ -3,7 +3,7 @@
 //! Resolves DNS once, rejects any non-public address in the answer set, pins the
 //! TCP connection to the validated address, verifies TLS SNI, and never follows redirects.
 use super::super::{expose, unix_seconds};
-use super::model::{EVENT_NAME, Subscription, ct_eq, random_hex};
+use super::model::{EVENT_NAME, SCHEDULE_EVENT_NAME, Subscription, ct_eq, random_hex};
 use anyhow::{Context, Result, ensure};
 use axum::http::{Request, StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -26,7 +26,6 @@ use tokio_rustls::{
 use url::Url;
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 8192;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug)]
 pub(super) struct PermanentDelivery;
@@ -41,12 +40,13 @@ pub(super) struct Sender {
     domain: String,
     tls: TlsConnector,
     concurrent: Semaphore,
+    timeout: Duration,
     #[cfg(test)]
     fixture_addr: Option<SocketAddr>,
 }
 
 impl Sender {
-    pub(super) fn new(domain: String) -> Result<Self> {
+    pub(super) fn new(domain: String, timeout_secs: u64, max_concurrent: usize) -> Result<Self> {
         ensure!(
             !domain.is_empty()
                 && domain.len() <= 253
@@ -67,7 +67,8 @@ impl Sender {
         Ok(Self {
             domain,
             tls: TlsConnector::from(Arc::new(config)),
-            concurrent: Semaphore::new(8),
+            concurrent: Semaphore::new(max_concurrent.max(1)),
+            timeout: Duration::from_secs(timeout_secs.max(1)),
             #[cfg(test)]
             fixture_addr: None,
         })
@@ -107,7 +108,7 @@ impl Sender {
             .concurrent
             .try_acquire()
             .context("outbound HTTPS concurrency limit reached")?;
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
+        tokio::time::timeout(self.timeout, async {
             #[cfg(test)]
             let chosen = match self.fixture_addr {
                 Some(addr) => addr,
@@ -232,6 +233,46 @@ impl Sender {
         .await?;
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn deliver_scheduled(
+        &self,
+        sub: &Subscription,
+        node: &str,
+        job_id: &str,
+        run_id: &str,
+        event_id: &str,
+        scheduled_at: u64,
+        at: u64,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let ts = rfc3339(at)?;
+        let sched_ts = rfc3339(scheduled_at)?;
+        let mut payload = json!({
+            "node_id": node,
+            "job_id": job_id,
+            "run_id": run_id,
+            "scheduled_at": sched_ts
+        });
+        if let Some(l) = label
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("label".into(), json!(l));
+        }
+        self.send(
+            sub,
+            event_id,
+            json!({
+                "eventId": event_id,
+                "name": SCHEDULE_EVENT_NAME,
+                "timestamp": ts,
+                "data": payload,
+                "cursor": null
+            }),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 pub(super) fn signature(key: &[u8], id: &str, time: &str, body: &[u8]) -> Result<String> {
@@ -342,6 +383,7 @@ mod tests {
             domain: "events.example.com".into(),
             tls,
             concurrent: Semaphore::new(1),
+            timeout: Duration::from_secs(6),
             fixture_addr: Some(listener.local_addr().unwrap()),
         };
         let server = tokio::spawn(async move {
