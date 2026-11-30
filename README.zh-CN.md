@@ -19,6 +19,8 @@
 
 面向 **Dot（支持多台 Dot 独立接入）**，核心目标是让 **VPS 对业务程序完全透明，`bdn` 充当统一网络底座**——用一台低配 1 GiB 小鸡做公网入口，充分释放 Dot **9C10G** 云主机算力，并通过 **MCP Events 自动唤醒**实现休眠后的无人值守恢复。
 
+> **v0.3.0 不间断运行实测**：Dot 云主机无操作约 **20 分钟**会自动关机；让 Dot 订阅 `bdn.scheduled_wake` 并设置每 **15 分钟**定时唤醒一次，赶在关机前把它叫醒，云主机即可**不间断持续运行**，与真正的私有主机无异。
+>
 > **v0.2.1 长时间挂机实测**：使用 v0.2.1 默认参数持续运行，Dot 云主机约每 **20 分钟**掉线一次，Dot 自主恢复约 **60 秒**，**每小时可用约 57 分钟**，可长期持续。
 >
 > **v0.2.0 实测恢复记录（2026-11-27）**：停掉 Dot 节点后，ChatGPT 约 **39 秒**自动唤醒 Dot、重启服务并恢复公网访问；全套三核心常驻内存合计 **17.6 MiB**。
@@ -29,7 +31,7 @@
 | :---: | :---: |
 | ![自动恢复前 Recovery Lab 在线状态](assets/dot-recovery-before.png) | ![MCP 自动唤醒重启后 Recovery Lab 恢复在线状态](assets/dot-recovery-after.png) |
 
-### 快速入门：四步完成持久化接入与自动恢复
+### 快速入门：五步完成持久化接入、自动恢复与不间断运行
 
 1. **在 VPS 部署进阶版服务端**（[进阶版部署指南](deploy/advanced/README.md)）：
    - 准备一台运行 Caddy 的低配公网 VPS，配置一个控制/认证域名（例如 `https://collab.example.com`，**后续 MCP 唤醒直接复用它下面的 `/mcp`，不需要第二个域名**），再配置用于对外发布服务的泛域名 DNS 与泛域名 TLS 证书（例如 `*.svc.example.com`）。
@@ -50,6 +52,7 @@
      - **透明出站代理**：`bdn proxy` / `bdn tunnel --proxy 127.0.0.1:7890` 提供本地混合 HTTP / CONNECT / SOCKS5 代理，业务程序只需常规代理环境变量，无需知道 VPS 地址。
    - 之后只需让 Dot **自主部署并发布公网服务，同时通过 MCP 订阅唤醒事件（`bdn.recovery_requested`）**并绑定固定的本地启动脚本。云主机空闲休眠或意外掉线时，VPS 会检测到 WSS 隧道断开（15 秒防抖）并自动触发 MCP 唤醒 Dot 重启服务、恢复公网访问。
    - **定时唤醒（v0.3.0 新增）**：复用同一个 `/mcp` 与 OAuth 绑定，订阅 `bdn.scheduled_wake` 后，既可由 Dot 执行 `bdn schedule add <job_id> --in 30m` / `--at <RFC3339>` / `--every 5m` / `--cron "0 8 * * *" --tz +08:00`（`list` / `pause` / `resume` / `remove`），也可在 ChatGPT 中直接通过 MCP 工具管理；无论 Dot 当前在线还是休眠均按时触发并支持幂等认领，所有默认阈值均可通过 `BDN_MCP_CONFIG` 配置文件（见 [mcp.example.json](deploy/advanced/mcp.example.json)）调整。
+5. **实现不间断持续运行（推荐）**：Dot 云主机无操作约 20 分钟会自动关机。让 Dot 通过 MCP 订阅 `bdn.scheduled_wake`，并注册一个每 15 分钟触发的定时唤醒（例如 `bdn schedule add keepalive --every 15m --label "keepalive"`）。同时约定 Dot 每次收到该事件后：认领本次唤醒（`claim_scheduled_wake`），检查隧道与各项服务是否正常运行，发现偶发中断（极少出现）立即执行固定的本地启动脚本恢复。这样每次都在关机前把 Dot 唤醒，云主机即可一直在线、持续对外提供服务；`bdn.recovery_requested` 断线自动恢复继续保留作为兜底。
 
 ### MCP 配置与 OAuth CIMD 授权
 

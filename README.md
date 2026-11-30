@@ -19,6 +19,8 @@ A tiny self-hosted gateway that runs on a single low-spec Oracle AMD micro VPS (
 
 Built for **Dot (multi-Dot supported)** with one goal: **keep the VPS invisible to application code, using `bdn` as unified network infrastructure** — use a tiny 1 GiB micro VPS as your public edge while turning a **9C10G** Dot cloud host into a persistent, self-healing public server via **MCP Events auto-wake**.
 
+> **v0.3.0 nonstop record**: The Dot cloud host shuts down after about **20 minutes** of inactivity. With Dot subscribed to `bdn.scheduled_wake` and a scheduled wake every **15 minutes**, Dot is woken before each shutdown and the host **runs nonstop**, just like a real private server.
+>
 > **v0.2.1 long-run record**: With the v0.2.1 defaults left running, the Dot cloud host drops roughly every **20 minutes** and Dot recovers on its own in about **60 s**, giving about **57 minutes of availability per hour**, sustained indefinitely.
 >
 > **v0.2.0 live recovery record (2026-11-27)**: After stopping the Dot node, ChatGPT woke Dot, restarted the backend and restored public access in about **39 s**. All three Rust server cores total **17.6 MiB** RSS.
@@ -29,7 +31,7 @@ Built for **Dot (multi-Dot supported)** with one goal: **keep the VPS invisible 
 | :---: | :---: |
 | ![Recovery Lab online before disconnect](assets/dot-recovery-before.png) | ![Recovery Lab restarted and online after automatic MCP wake](assets/dot-recovery-after.png) |
 
-### Quick Start: 4 Steps to Persistent Services & Auto-Recovery
+### Quick Start: 5 Steps to Persistent Services, Auto-Recovery & Nonstop Uptime
 
 1. **Deploy the Advanced Server on your VPS** ([deployment guide](deploy/advanced/README.md)):
    - Prepare one low-spec public VPS running Caddy with one control/auth domain (e.g. `https://collab.example.com` — **MCP wake reuses `/mcp` on this same domain, so no second domain is needed**) plus wildcard DNS & TLS (e.g. `*.svc.example.com`) for public subdomains.
@@ -50,6 +52,7 @@ Built for **Dot (multi-Dot supported)** with one goal: **keep the VPS invisible 
      - **Transparent outbound proxy**: `bdn proxy` / `bdn tunnel --proxy 127.0.0.1:7890` provides a local mixed HTTP / CONNECT / SOCKS5 proxy; apps only need standard proxy env vars and never know the VPS address.
    - From then on, simply ask Dot to **autonomously deploy & publish public services while subscribing to MCP wake events (`bdn.recovery_requested`)** bound to its fixed local startup script. Whenever the cloud host sleeps or disconnects, the VPS detects the dropped WSS tunnel (15 s debounce) and automatically triggers MCP to wake Dot, restart the app, and restore public access.
    - **Scheduled wakes (new in v0.3.0)**: Reusing the same `/mcp` URL and OAuth binding, subscribe to `bdn.scheduled_wake` and manage timers from **either** Dot CLI (`bdn schedule add <job_id> --in 30m` / `--at <RFC3339>` / `--every 5m` / `--cron "0 8 * * *" --tz +08:00`, plus `list` / `pause` / `resume` / `remove`) or ChatGPT MCP tools. Timers fire whether Dot is online or sleeping with idempotent claiming, and all defaults can be tuned via `BDN_MCP_CONFIG` (see [mcp.example.json](deploy/advanced/mcp.example.json)).
+5. **Run nonstop (recommended)**: The Dot cloud host shuts down after about 20 minutes of inactivity. Have Dot subscribe to `bdn.scheduled_wake` via MCP and register a wake every 15 minutes (e.g. `bdn schedule add keepalive --every 15m --label "keepalive"`). Tell Dot that on every such event it must claim the wake (`claim_scheduled_wake`), check that the tunnel and all services are running, and if anything has dropped (rare) restore it right away with the fixed local startup script. Dot is woken before each shutdown, so the host stays online and keeps serving; `bdn.recovery_requested` disconnect recovery stays on as a fallback.
 
 ### MCP Configuration & CIMD OAuth Authorization
 
